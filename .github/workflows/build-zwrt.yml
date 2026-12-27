@@ -1280,7 +1280,7 @@ jobs:
       KEEP_SUCCESS: "5"
       KEEP_FAILURE: "5"
       KEEP_SKIPPED: "20"
-      KEEP_RELEASES: "10"
+      KEEP_RELEASES: "15"
 
     steps:
       - name: 01 - Prune old workflow runs
