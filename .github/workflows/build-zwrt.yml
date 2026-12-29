@@ -1175,6 +1175,8 @@ jobs:
           - Sysupgrade firmware
           - Initramfs firmware
           - SHA256 checksums
+
+          https://github.com/ycl2006/F7005MV3-ZWRT-Build/releases
           EOF
 
           echo "===== Release notes preview ====="
