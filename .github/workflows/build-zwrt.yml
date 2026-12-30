@@ -1067,7 +1067,7 @@ jobs:
       # 21. 上传固件 Artifact
       - name: 21 - Upload firmware artifacts
         if: success()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: F7005MV3-ZWRT-${{ github.run_number }}
           path: firmware/
@@ -1250,7 +1250,7 @@ jobs:
       # 24. 上传诊断 Artifact（失败也可取回，且不阻断后续）
       - name: 24 - Upload diagnostics artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: F7005MV3-ZWRT-diagnostics-${{ github.run_number }}
           path: diagnostics/
