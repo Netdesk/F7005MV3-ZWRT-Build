@@ -50,7 +50,7 @@
 | 设备型号 | ZTE ZXHN F7005MV3 |
 | SoC 平台 | ZTE ZX279133 |
 | 固件基础 | ZWRT |
-| 上游分支 | `next` |
+| 上游分支 | `master` |
 | Target | `zte/zx279133` |
 | Profile | `zte_f7005mv3` |
 
