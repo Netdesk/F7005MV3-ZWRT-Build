@@ -2,13 +2,8 @@
 on:
   workflow_dispatch:
     inputs:
-      force_build:
-        description: 'Force build even if upstream commit matches last recorded commit'
-        type: boolean
-        default: false
-
-      zwrt_ref:
-        description: 'Exact upstream ZWRT commit SHA (leave empty to use latest next)'
+      branches_json:
+        description: 'Internal branch list supplied by poll-upstream.yml; leave empty for all branches'
         type: string
         required: false
         default: ''
@@ -21,122 +16,74 @@ concurrency:
   group: f7005mv3-zwrt-build
   cancel-in-progress: false
 
-
 jobs:
   check-upstream:
-    name: Check upstream ZWRT updates
+    name: Discover upstream branches
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
-      should_build: ${{ steps.compare.outputs.should_build }}
-      commit: ${{ steps.compare.outputs.commit }}
-      short_commit: ${{ steps.compare.outputs.short_commit }}
-      reason: ${{ steps.compare.outputs.reason }}
+      matrix: ${{ steps.discover.outputs.matrix }}
+      has_branches: ${{ steps.discover.outputs.has_branches }}
 
     steps:
-      - name: Checkout repository (SHA-256)
+      - name: Discover or accept selected upstream branches
+        id: discover
         env:
           GH_TOKEN: ${{ github.token }}
+          REQUESTED_BRANCHES: ${{ inputs.branches_json || '' }}
         shell: bash
         run: |
           set -euo pipefail
 
-          rm -rf .git
-          git init --object-format=sha256
-          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin main
-          git checkout -B main FETCH_HEAD
-          git rev-parse --show-object-format
-
-      - name: Compare upstream commit
-        id: compare
-        env:
-          FORCE_BUILD: ${{ inputs.force_build || false }}
-          REQUESTED_ZWRT_REF: ${{ inputs.zwrt_ref || '' }}
-          GIT_TERMINAL_PROMPT: '0'
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          UPSTREAM_COMMIT=""
-
-          if [[ -n "$REQUESTED_ZWRT_REF" ]]; then
-            echo "===== Use requested upstream commit ====="
-
-            if [[ ! "$REQUESTED_ZWRT_REF" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "ERROR: Invalid requested ZWRT commit SHA"
-              exit 1
-            fi
-
-            UPSTREAM_COMMIT="$REQUESTED_ZWRT_REF"
-            echo "Pinned upstream commit: $UPSTREAM_COMMIT"
-
+          if [[ -n "$REQUESTED_BRANCHES" ]]; then
+            echo "Using branch list selected by poll-upstream.yml"
+            printf '%s' "$REQUESTED_BRANCHES" > branches.json
           else
-            echo "===== Get latest upstream next commit ====="
-
-            for attempt in 1 2 3; do
-              UPSTREAM_COMMIT="$(git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=15 \
-                ls-remote https://github.com/fxfall/ZWRT.git refs/heads/master \
-                | awk 'NR==1 {print $1}' || true)"
-
-              if [[ "$UPSTREAM_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-                break
-              fi
-
-              UPSTREAM_COMMIT=""
-              echo "WARN: git ls-remote attempt $attempt failed, retrying..."
-              sleep 3
-            done
-
-            if [[ ! "$UPSTREAM_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "ERROR: Cannot fetch valid upstream commit for refs/heads/next"
-              exit 1
-            fi
+            echo "Discovering every branch in fxfall/ZWRT"
+            gh api --paginate "repos/fxfall/ZWRT/branches?per_page=100" \
+              --jq '.[] | {branch: .name, commit: .commit.sha}' \
+              | jq -s '.' > branches.json
           fi
 
-          SHORT_COMMIT="${UPSTREAM_COMMIT:0:8}"
-          STATE_FILE=".zwrt-last-successful-commit"
-          LAST_COMMIT=""
+          jq -e '
+            type == "array" and
+            all(.[ ];
+              (.branch | type == "string" and length > 0) and
+              (.commit | type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$"))
+            )
+          ' branches.json >/dev/null
 
-          if [[ -f "$STATE_FILE" ]]; then
-            LAST_COMMIT="$(tr -d '[:space:]' < "$STATE_FILE")"
+          # Remove duplicate branch entries and create a native GitHub Actions matrix.
+          MATRIX="$(jq -c '
+            unique_by(.branch)
+            | {include: map({branch: .branch, commit: .commit})}
+          ' branches.json)"
+          COUNT="$(jq '.include | length' <<< "$MATRIX")"
+
+          if [[ "$COUNT" -eq 0 ]]; then
+            echo "::error::No upstream branches were discovered or selected."
+            exit 1
           fi
 
-          FORCE_BUILD="${FORCE_BUILD:-false}"
-
-          if [[ "$GITHUB_EVENT_NAME" != "schedule" && "$FORCE_BUILD" == "true" ]]; then
-            SHOULD_BUILD="true"
-            REASON="manual force_build"
-          elif [[ "$UPSTREAM_COMMIT" != "$LAST_COMMIT" ]]; then
-            SHOULD_BUILD="true"
-            REASON="upstream commit changed"
-          else
-            SHOULD_BUILD="false"
-            REASON="no upstream update"
-          fi
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "has_branches=true" >> "$GITHUB_OUTPUT"
 
           {
-            echo "commit=$UPSTREAM_COMMIT"
-            echo "short_commit=$SHORT_COMMIT"
-            echo "should_build=$SHOULD_BUILD"
-            echo "reason=$REASON"
-          } >> "$GITHUB_OUTPUT"
-
-          {
-            echo "### Upstream Check"
-            echo "- Event: \`$GITHUB_EVENT_NAME\`"
-            echo "- Upstream (\`refs/heads/next\`): \`$UPSTREAM_COMMIT\`"
-            echo "- Last recorded: \`${LAST_COMMIT:-none}\`"
-            echo "- Decision: **$SHOULD_BUILD** ($REASON)"
+            echo "### Upstream branch matrix"
+            jq -r '.include[] | "- `\(.branch)` — `\(.commit)`"' <<< "$MATRIX"
+            echo "- Branches queued: $COUNT"
           } >> "$GITHUB_STEP_SUMMARY"
 
-
   # ==========================================
-  # 2. 编译 F7005MV3
+  # 2. 每个上游分支独立编译 F7005MV3
   # ==========================================
   build:
-    name: ZWRT-F7005MV3 (${{ needs.check-upstream.outputs.short_commit }})
+    name: F7005MV3 / ${{ matrix.branch }} / ${{ matrix.commit }}
     needs: check-upstream
-    if: needs.check-upstream.outputs.should_build == 'true'
+    if: needs.check-upstream.outputs.has_branches == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.check-upstream.outputs.matrix) }}
 
     runs-on: ubuntu-24.04
     timeout-minutes: 360
@@ -144,22 +91,16 @@ jobs:
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       FORCE_UNSAFE_CONFIGURE: 1
+      ZWRT_BRANCH: ${{ matrix.branch }}
+      ZWRT_COMMIT: ${{ matrix.commit }}
 
     steps:
-      # 01. 获取编译配置（SHA-256 兼容）
+      # 01. 获取本仓库编译配置
       - name: 01 - Checkout build configuration
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          rm -rf .git zwrt
-          git init --object-format=sha256
-          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin main
-          git checkout -B main FETCH_HEAD
-          git rev-parse --show-object-format
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 1
 
       # 02. 清理 Runner 磁盘
       - name: 02 - Free disk space
@@ -197,80 +138,99 @@ jobs:
         uses: actions/cache@v5
         with:
           path: .ccache
-          key: zwrt-f7005-ccache-${{ runner.os }}-${{ needs.check-upstream.outputs.short_commit }}
+          key: zwrt-f7005-ccache-${{ runner.os }}-${{ matrix.branch }}-${{ matrix.commit }}
           restore-keys: |
-            zwrt-f7005-ccache-${{ runner.os }}-
+            zwrt-f7005-ccache-${{ runner.os }}-${{ matrix.branch }}-
 
 
 
 
-      # 06. 下载 ZWRT 源码
-      - name: 06 - Clone ZWRT next
-        env:
-          ZWRT_COMMIT: ${{ needs.check-upstream.outputs.commit }}
+      # 06. 下载指定分支的 ZWRT 源码
+      - name: 06 - Clone selected ZWRT branch
+        id: clone
         shell: bash
         run: |
           set -euo pipefail
 
-          rm -rf zwrt
-          git clone --no-checkout \
-            https://github.com/fxfall/ZWRT.git zwrt
+          echo "Upstream branch: $ZWRT_BRANCH"
+          echo "Pinned commit:   $ZWRT_COMMIT"
 
+          if [[ ! "$ZWRT_COMMIT" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo "ERROR: Invalid upstream commit SHA"
+            exit 1
+          fi
+
+          rm -rf zwrt
+          git clone --no-checkout https://github.com/fxfall/ZWRT.git zwrt
           cd zwrt
 
-          # 获取 master 分支完整历史及远程跟踪分支
           git fetch --no-tags origin \
-            +refs/heads/master:refs/remotes/origin/master
+            "+refs/heads/${ZWRT_BRANCH}:refs/remotes/origin/${ZWRT_BRANCH}"
+          git checkout --detach "$ZWRT_COMMIT"
 
-          # 创建本地 next 分支，指向本次指定的上游提交
-          git checkout -B master "$ZWRT_COMMIT"
-
-          # 设置 origin/next 为上游跟踪分支
-          git branch --set-upstream-to=origin/master master
-
-          # 验证提交一致性
           ACTUAL_COMMIT="$(git rev-parse HEAD)"
-          if [ "$ACTUAL_COMMIT" != "$ZWRT_COMMIT" ]; then
+          if [[ "$ACTUAL_COMMIT" != "$ZWRT_COMMIT" ]]; then
             echo "ERROR: Upstream commit mismatch"
             echo "Expected: $ZWRT_COMMIT"
             echo "Actual:   $ACTUAL_COMMIT"
             exit 1
           fi
 
-          # 验证完整历史
-          echo "===== Git repository status ====="
-          git rev-parse --is-shallow-repository
-
-          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+          if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
+            git fetch --unshallow origin
+          fi
+          if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
             echo "ERROR: ZWRT repository is still shallow."
             exit 1
           fi
 
-          # 记录上游提交
+          # Stable, collision-resistant identifiers for artifact/release/state names.
+          BRANCH_LABEL="$(printf '%s' "$ZWRT_BRANCH" | tr -cs 'A-Za-z0-9._-' '-')"
+          BRANCH_HASH="$(printf '%s' "$ZWRT_BRANCH" | sha256sum | cut -c1-10)"
+          BRANCH_SLUG="${BRANCH_LABEL:0:40}-${BRANCH_HASH}"
+          BRANCH_B64="$(printf '%s' "$ZWRT_BRANCH" | base64 -w0 | tr '+/' '-_' | tr -d '=')"
+          DEFAULT_BRANCH="$(git ls-remote --symref https://github.com/fxfall/ZWRT.git HEAD \
+            | awk '$1 == "ref:" && $3 == "HEAD" {sub("refs/heads/", "", $2); print $2; exit}')"
+          if [[ -z "$DEFAULT_BRANCH" ]]; then
+            echo "ERROR: Cannot determine upstream default branch."
+            exit 1
+          fi
+          if [[ "$ZWRT_BRANCH" == "$DEFAULT_BRANCH" ]]; then
+            IS_DEFAULT_BRANCH="true"
+          else
+            IS_DEFAULT_BRANCH="false"
+          fi
+          {
+            echo "ZWRT_BRANCH_LABEL=$BRANCH_LABEL"
+            echo "ZWRT_BRANCH_SLUG=$BRANCH_SLUG"
+            echo "ZWRT_BRANCH_B64=$BRANCH_B64"
+            echo "ZWRT_DEFAULT_BRANCH=$DEFAULT_BRANCH"
+            echo "ZWRT_IS_DEFAULT_BRANCH=$IS_DEFAULT_BRANCH"
+          } >> "$GITHUB_ENV"
+          echo "branch_slug=$BRANCH_SLUG" >> "$GITHUB_OUTPUT"
+
           git rev-parse HEAD | tee ../zwrt-commit.txt
 
-          # 检查版本基准提交是否存在
           echo "===== Check REBOOT base commit ====="
           REBOOT=ee53a240ac902dc83209008a2671e7fdcf55957a
-          git cat-file -e "$REBOOT^{commit}"
+          if ! git cat-file -e "$REBOOT^{commit}" 2>/dev/null; then
+            echo "ERROR: Required revision base $REBOOT is not present in branch $ZWRT_BRANCH history."
+            echo "This branch cannot safely use the existing getver.sh revision calculation."
+            exit 1
+          fi
 
-          # 检查 version 文件
           echo "===== Check version file ====="
           if [ -f version ]; then
-            echo "Found version file:"
             cat version
           else
             echo "No version file found."
           fi
 
-          # 显示 getver.sh 使用的提交计数
           echo "===== ZWRT revision commit count ====="
           git rev-list --count "$REBOOT..HEAD"
 
-          # 显示 ZWRT 原生版本
           echo "===== Native ZWRT revision ====="
           bash scripts/getver.sh
-
 
       # 07. 准备自定义文件
       - name: 07 - Prepare custom firmware files
@@ -315,9 +275,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: zwrt/dl
-          key: zwrt-f7005-dl-${{ runner.os }}-${{ needs.check-upstream.outputs.short_commit }}
+          key: zwrt-f7005-dl-${{ runner.os }}-${{ matrix.branch }}-${{ matrix.commit }}
           restore-keys: |
-            zwrt-f7005-dl-${{ runner.os }}-
+            zwrt-f7005-dl-${{ runner.os }}-${{ matrix.branch }}-
 
       # 10. 添加 Vantage 官方软件源
       - name: 10 - Add Vantage feed
@@ -1069,7 +1029,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v6
         with:
-          name: F7005MV3-ZWRT-${{ github.run_number }}
+          name: F7005MV3-ZWRT-${{ steps.clone.outputs.branch_slug }}-${{ github.run_number }}
           path: firmware/
           retention-days: 90
           if-no-files-found: error
@@ -1086,9 +1046,9 @@ jobs:
           set -euo pipefail
 
           DIR="firmware"
-          SHORT_COMMIT="${{ needs.check-upstream.outputs.short_commit }}"
+          SHORT_COMMIT="${UPSTREAM_COMMIT:0:8}"
           UPSTREAM_COMMIT="$(tr -d '[:space:]' < zwrt-commit.txt)"
-          TAG="zwrt-$(date -u +%Y%m%d-%H%M)-run${GITHUB_RUN_NUMBER}"
+          TAG="zwrt-${ZWRT_BRANCH_SLUG}-$(date -u +%Y%m%d-%H%M)-run${GITHUB_RUN_NUMBER}"
 
           echo "===== Verify upstream commit ====="
 
@@ -1151,6 +1111,9 @@ jobs:
           cat > "$NOTES_FILE" <<EOF
           ## F7005MV3 ZWRT Firmware
 
+          - Upstream branch: `${ZWRT_BRANCH}`
+          - Upstream commit: `${UPSTREAM_COMMIT}`
+
           F7005MV3 ZWRT 自动编译固件，刷机需清理配置避免未知错误。
 
           ### Upstream Updates
@@ -1184,18 +1147,26 @@ jobs:
 
           echo "===== Publish GitHub Release ====="
 
+          RELEASE_FLAGS=()
+          if [[ "$ZWRT_IS_DEFAULT_BRANCH" != "true" ]]; then
+            # Keep non-default branch releases out of GitHub's "latest release"
+            # so the router's fwupdate feed continues to track the default branch.
+            RELEASE_FLAGS+=(--prerelease)
+          fi
+
           gh release create "$TAG" \
             "$SYSUPGRADE" \
             "$INITRAMFS" \
             "$SHA256SUMS" \
-            --title "F7005MV3-${REVISION}" \
-            --notes-file "$NOTES_FILE"
+            --title "F7005MV3-${ZWRT_BRANCH_LABEL}-${REVISION}" \
+            --notes-file "$NOTES_FILE" \
+            "${RELEASE_FLAGS[@]}"
 
           echo "SUCCESS: GitHub Release published."
 
 
-      # 23. 保存成功编译的上游 Commit
-      - name: 23 - Save successful upstream commit
+      # 23. 仅在固件发布成功后保存该分支的成功 Commit
+      - name: 23 - Save successful branch commit
         if: success()
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1203,48 +1174,43 @@ jobs:
         run: |
           set -euo pipefail
 
-          REPO_DIR="$GITHUB_WORKSPACE"
-          UPSTREAM_COMMIT="$(tr -d '[:space:]' < "$REPO_DIR/zwrt-commit.txt")"
-
+          UPSTREAM_COMMIT="$(tr -d '[:space:]' < zwrt-commit.txt)"
           if [[ ! "$UPSTREAM_COMMIT" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
             echo "ERROR: Invalid upstream commit SHA"
             exit 1
           fi
 
-          git -C "$REPO_DIR" config user.name "github-actions[bot]"
-          git -C "$REPO_DIR" config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
+          STATE_DIR="$GITHUB_WORKSPACE/.zwrt-last-successful"
+          STATE_FILE="$STATE_DIR/${ZWRT_BRANCH_B64}.txt"
+          mkdir -p "$STATE_DIR"
 
-          for attempt in 1 2 3; do
-            echo "Push attempt ${attempt}/3"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
 
-            git -C "$REPO_DIR" remote set-url origin \
-              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-            git -C "$REPO_DIR" fetch origin main
-            git -C "$REPO_DIR" checkout -B main FETCH_HEAD
+          for attempt in 1 2 3 4 5; do
+            echo "State push attempt ${attempt}/5 for ${ZWRT_BRANCH}"
+            git fetch origin main
+            git checkout -B main origin/main
 
-            printf '%s\n' "$UPSTREAM_COMMIT" \
-              > "$REPO_DIR/.zwrt-last-successful-commit"
+            mkdir -p "$STATE_DIR"
+            printf '%s\n' "$UPSTREAM_COMMIT" > "$STATE_FILE"
+            git add "$STATE_FILE"
 
-            git -C "$REPO_DIR" add .zwrt-last-successful-commit
-
-            if git -C "$REPO_DIR" diff --cached --quiet; then
-              echo "Commit record unchanged."
+            if git diff --cached --quiet; then
+              echo "Branch state already records this commit."
               exit 0
             fi
 
-            git -C "$REPO_DIR" commit \
-              -m "chore: update last successful ZWRT commit [skip ci]"
-
-            if git -C "$REPO_DIR" push origin HEAD:main; then
-              echo "SUCCESS: Upstream commit record updated."
+            git commit -m "chore: record successful ZWRT branch ${ZWRT_BRANCH} [skip ci]"
+            if git push origin HEAD:main; then
+              echo "SUCCESS: Recorded ${ZWRT_BRANCH} at ${UPSTREAM_COMMIT}"
               exit 0
             fi
-
             sleep 3
           done
 
-          echo "ERROR: Failed to update upstream commit."
+          echo "ERROR: Could not push successful branch state after retries."
           exit 1
 
       # 24. 上传诊断 Artifact（失败也可取回，且不阻断后续）
@@ -1252,7 +1218,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: F7005MV3-ZWRT-diagnostics-${{ github.run_number }}
+          name: F7005MV3-ZWRT-diagnostics-${{ steps.clone.outputs.branch_slug }}-${{ github.run_number }}
           path: diagnostics/
           retention-days: 14
           if-no-files-found: ignore
@@ -1271,7 +1237,7 @@ jobs:
   cleanup:
     name: Cleanup old runs and releases
     needs: [check-upstream, build]
-    if: needs.build.result == 'success'
+    if: always() && needs.check-upstream.result == 'success' && needs.build.result != 'skipped'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
