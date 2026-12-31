@@ -1,15 +1,7 @@
-
 name: Poll ZWRT Upstream
 
 on:
   workflow_dispatch:
-    inputs:
-      force_build:
-        description: 'Force build all upstream branches'
-        required: true
-        type: boolean
-        default: true
-
   schedule:
     - cron: '20 * * * *'
 
@@ -25,7 +17,7 @@ jobs:
   poll:
     name: Discover branches and check updates
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Discover all upstream branches
@@ -36,149 +28,87 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "===== Discover upstream branches ====="
-
           for attempt in 1 2 3; do
-            if gh api --paginate \
-              "repos/fxfall/ZWRT/branches?per_page=100" \
+            if gh api --paginate "repos/fxfall/ZWRT/branches?per_page=100" \
               --jq '.[] | {branch: .name, commit: .commit.sha}' \
               | jq -s '.' > branches.json; then
               if jq -e '
                 type == "array" and length > 0 and
-                all(.[];
+                all(.[ ];
                   (.branch | type == "string" and length > 0) and
-                  (.commit | test("^[0-9a-f]{40}$|^[0-9a-f]{64}$"))
+                  (.commit | type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$"))
                 )
               ' branches.json >/dev/null; then
                 break
               fi
             fi
-
-            echo "WARN: Branch discovery attempt $attempt failed."
-
             if [[ "$attempt" -eq 3 ]]; then
-              echo "::error::Cannot discover valid upstream branches."
+              echo "::error::Unable to discover a valid upstream branch list."
               exit 1
             fi
-
+            echo "WARN: Branch discovery attempt $attempt failed; retrying."
             sleep 5
           done
 
-          echo "===== Discovered branches ====="
-          jq -r '.[] | "\(.branch) \(.commit)"' branches.json
+          echo "Discovered $(jq 'length' branches.json) branches."
+          jq -r '.[] | "- `\(.branch)` — `\(.commit)`"' branches.json >> "$GITHUB_STEP_SUMMARY"
 
-          echo "branch_count=$(jq 'length' branches.json)" >> "$GITHUB_OUTPUT"
-
-          {
-            echo "### Upstream branches"
-            jq -r '.[] | "- `\(.branch)` — `\(.commit)`"' branches.json
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Compare branch commits
+      - name: Compare branch commits against successful build records
         id: compare
         env:
           GH_TOKEN: ${{ github.token }}
-          FORCE_BUILD: ${{ inputs.force_build || false }}
         shell: bash
         run: |
           set -euo pipefail
 
           REPO="$GITHUB_REPOSITORY"
-          STATE_FILE=".zwrt-last-successful-commits.json"
-
-          echo "===== Read successful commit records ====="
-
-          STATE_CONTENT="$(
-            gh api "repos/$REPO/contents/$STATE_FILE?ref=main" \
-              --jq '.content' 2>/dev/null \
-              | base64 -d 2>/dev/null \
-              || true
-          )"
-
-          if [[ -z "$STATE_CONTENT" ]]; then
-            STATE_CONTENT='{}'
-          fi
-
-          if ! jq -e 'type == "object"' <<< "$STATE_CONTENT" >/dev/null; then
-            echo "::error::Invalid branch state JSON."
-            exit 1
-          fi
-
-          echo "$STATE_CONTENT" > state.json
-
-          echo "===== Check active build runs ====="
-
-          ACTIVE_RUNS="$(
-            gh api "repos/$REPO/actions/workflows/build-zwrt.yml/runs?per_page=100" \
-              --jq '[.workflow_runs[]
-                | select(
-                    .status == "in_progress" or
-                    .status == "queued" or
-                    .status == "waiting" or
-                    .status == "requested" or
-                    .status == "pending"
-                  )
-              ] | length'
-          )"
-
-          echo "Active build runs: $ACTIVE_RUNS"
-
-          echo "===== Compare every branch ====="
-
           BUILD_ENTRIES='[]'
-          FORCE_BUILD="${FORCE_BUILD:-false}"
+          ACTIVE_RUNS="$(gh api "repos/$REPO/actions/workflows/build-zwrt.yml/runs?per_page=100" \
+            --jq '[.workflow_runs[] | select(
+              .status == "in_progress" or .status == "queued" or
+              .status == "waiting" or .status == "requested" or .status == "pending"
+            )] | length')"
+          echo "Active build runs: $ACTIVE_RUNS"
 
           while IFS= read -r ENTRY; do
             BRANCH="$(jq -r '.branch' <<< "$ENTRY")"
             COMMIT="$(jq -r '.commit' <<< "$ENTRY")"
+            BRANCH_B64="$(printf '%s' "$BRANCH" | base64 -w0 | tr '+/' '-_' | tr -d '=')"
+            STATE_PATH=".zwrt-last-successful/${BRANCH_B64}.txt"
 
-            LAST_COMMIT="$(
-              jq -r --arg branch "$BRANCH" \
-                '.[$branch] // ""' state.json
-            )"
+            LAST_COMMIT=""
+            STATE_CONTENT="$(gh api "repos/$REPO/contents/$STATE_PATH?ref=main" \
+              --jq '.content' 2>/dev/null | base64 -d 2>/dev/null || true)"
+            if [[ -n "$STATE_CONTENT" ]]; then
+              LAST_COMMIT="$(tr -d '[:space:]' <<< "$STATE_CONTENT")"
+            fi
 
             echo ""
             echo "Branch: $BRANCH"
-            echo "Current: $COMMIT"
+            echo "Current commit: $COMMIT"
             echo "Last successful: ${LAST_COMMIT:-none}"
 
-            if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" \
-              && "$FORCE_BUILD" == "true" ]]; then
-
-              BUILD_REASON="manual force build"
-
+            if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+              REASON="manual dispatch: build all branches"
             elif [[ "$COMMIT" != "$LAST_COMMIT" ]]; then
-
-              BUILD_REASON="upstream commit changed"
-
+              REASON="upstream commit changed"
             else
               echo "No update: $BRANCH"
               continue
             fi
 
-            echo "Selected: $BRANCH ($BUILD_REASON)"
-
-            BUILD_ENTRIES="$(
-              jq -c \
-                --arg branch "$BRANCH" \
-                --arg commit "$COMMIT" \
-                '. + [{branch: $branch, commit: $commit}]' \
-                <<< "$BUILD_ENTRIES"
-            )"
-
+            echo "Selected: $BRANCH ($REASON)"
+            BUILD_ENTRIES="$(jq -c --arg branch "$BRANCH" --arg commit "$COMMIT" \
+              '. + [{branch: $branch, commit: $commit}]' <<< "$BUILD_ENTRIES")"
           done < <(jq -c '.[]' branches.json)
-
-          echo "===== Build decision ====="
 
           if [[ "$ACTIVE_RUNS" -gt 0 ]]; then
             SHOULD_BUILD="false"
             BUILD_ENTRIES='[]'
-            REASON="another build is already running or queued"
-
+            REASON="another build workflow run is already active or queued"
           elif [[ "$(jq 'length' <<< "$BUILD_ENTRIES")" -gt 0 ]]; then
             SHOULD_BUILD="true"
             REASON="selected upstream branches need building"
-
           else
             SHOULD_BUILD="false"
             REASON="no upstream updates"
@@ -194,12 +124,12 @@ jobs:
             echo "### Branch comparison"
             echo "- Discovered branches: $(jq 'length' branches.json)"
             echo "- Selected branches: $(jq 'length' <<< "$BUILD_ENTRIES")"
-            echo "- Active builds: $ACTIVE_RUNS"
+            echo "- Active build runs: $ACTIVE_RUNS"
             echo "- Decision: **$SHOULD_BUILD**"
             echo "- Reason: $REASON"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Trigger firmware build
+      - name: Trigger matrix firmware build
         if: steps.compare.outputs.should_build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -208,21 +138,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "===== Dispatch multi-branch build ====="
-
           echo "$BRANCHES_JSON" | jq -e '
             type == "array" and length > 0 and
-            all(.[];
+            all(.[ ];
               (.branch | type == "string" and length > 0) and
-              (.commit | test("^[0-9a-f]{40}$|^[0-9a-f]{64}$"))
+              (.commit | type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$"))
             )
           ' >/dev/null
 
           gh workflow run build-zwrt.yml \
             --repo "$GITHUB_REPOSITORY" \
             --ref main \
-            -f force_build=true \
             -f branches_json="$BRANCHES_JSON"
 
-          echo "Build workflow dispatched."
-          echo "$BRANCHES_JSON" | jq .
+          echo "Matrix build dispatched for $(jq 'length' <<< "$BRANCHES_JSON") branches."
