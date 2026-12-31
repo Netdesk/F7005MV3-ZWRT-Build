@@ -17,7 +17,7 @@
 
 ## 项目简介
 
-本项目基于 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) 上游 `next` 分支，为中兴 ZXHN F7005MV3 定制固件，并使用 GitHub Actions 实现自动化检测、配置、编译和发布。
+本项目基于 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) 上游 ，为中兴 ZXHN F7005MV3 定制固件，并使用 GitHub Actions 实现自动化检测、配置、编译和发布。
 
 在保留上游设备适配及 PON / NPU 相关功能的基础上，集成 Vantage LuCI 主题、自动重启服务、常用工具、APK 软件源配置，并提供适用于 F7005 ZTE NPU-SQM v5 的自定义 OAF 应用识别规则。
 
