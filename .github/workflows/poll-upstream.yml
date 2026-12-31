@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       force_build:
-        description: 'Force firmware build'
+        description: 'Force build all upstream branches'
         required: true
         type: boolean
         default: true
@@ -23,75 +23,90 @@ concurrency:
 
 jobs:
   poll:
-    name: Check upstream and trigger build
+    name: Discover branches and check updates
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
-      - name: Check upstream commit
-        id: check
+      - name: Discover all upstream branches
+        id: discover
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
 
-          REPO="$GITHUB_REPOSITORY"
-          STATE_FILE=".zwrt-last-successful-commit"
-
-          echo "===== 1. Get upstream commit ====="
-
-          UPSTREAM_COMMIT=""
+          echo "===== Discover upstream branches ====="
 
           for attempt in 1 2 3; do
-            echo "Checking upstream attempt $attempt..."
-
-            API_RESULT=""
-
-            if API_RESULT="$(
-              gh api \
-                repos/fxfall/ZWRT/branches/master \
-                --jq '.commit.sha' 2>&1
-            )"; then
-              if [[ "$API_RESULT" =~ ^[0-9a-f]{40}$ ]]; then
-                UPSTREAM_COMMIT="$API_RESULT"
-                echo "Upstream check successful."
+            if gh api --paginate \
+              "repos/fxfall/ZWRT/branches?per_page=100" \
+              --jq '.[] | {branch: .name, commit: .commit.sha}' \
+              | jq -s '.' > branches.json; then
+              if jq -e '
+                type == "array" and length > 0 and
+                all(.[];
+                  (.branch | type == "string" and length > 0) and
+                  (.commit | test("^[0-9a-f]{40}$|^[0-9a-f]{64}$"))
+                )
+              ' branches.json >/dev/null; then
                 break
-              else
-                echo "Invalid upstream response: $API_RESULT"
               fi
-            else
-              echo "GitHub API request failed:"
-              echo "$API_RESULT"
             fi
 
-            if [[ "$attempt" -lt 3 ]]; then
-              echo "Retrying in 5 seconds..."
-              sleep 5
+            echo "WARN: Branch discovery attempt $attempt failed."
+
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "::error::Cannot discover valid upstream branches."
+              exit 1
             fi
+
+            sleep 5
           done
 
-          if [[ ! "$UPSTREAM_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Cannot obtain valid upstream commit after 3 attempts."
-            exit 1
-          fi
+          echo "===== Discovered branches ====="
+          jq -r '.[] | "\(.branch) \(.commit)"' branches.json
 
-          echo "Upstream: $UPSTREAM_COMMIT"
+          echo "branch_count=$(jq 'length' branches.json)" >> "$GITHUB_OUTPUT"
 
-          echo "===== 2. Read last successful commit ====="
+          {
+            echo "### Upstream branches"
+            jq -r '.[] | "- `\(.branch)` — `\(.commit)`"' branches.json
+          } >> "$GITHUB_STEP_SUMMARY"
 
-          LAST_COMMIT="$(
+      - name: Compare branch commits
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_BUILD: ${{ inputs.force_build || false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REPO="$GITHUB_REPOSITORY"
+          STATE_FILE=".zwrt-last-successful-commits.json"
+
+          echo "===== Read successful commit records ====="
+
+          STATE_CONTENT="$(
             gh api "repos/$REPO/contents/$STATE_FILE?ref=main" \
               --jq '.content' 2>/dev/null \
-              | tr -d '\n' \
               | base64 -d 2>/dev/null \
-              | tr -d '[:space:]' \
               || true
           )"
 
-          echo "Last successful: ${LAST_COMMIT:-none}"
+          if [[ -z "$STATE_CONTENT" ]]; then
+            STATE_CONTENT='{}'
+          fi
 
-          echo "===== 3. Check existing build runs ====="
+          if ! jq -e 'type == "object"' <<< "$STATE_CONTENT" >/dev/null; then
+            echo "::error::Invalid branch state JSON."
+            exit 1
+          fi
+
+          echo "$STATE_CONTENT" > state.json
+
+          echo "===== Check active build runs ====="
 
           ACTIVE_RUNS="$(
             gh api "repos/$REPO/actions/workflows/build-zwrt.yml/runs?per_page=100" \
@@ -108,63 +123,106 @@ jobs:
 
           echo "Active build runs: $ACTIVE_RUNS"
 
-          echo "===== 4. Decide whether to build ====="
+          echo "===== Compare every branch ====="
+
+          BUILD_ENTRIES='[]'
+          FORCE_BUILD="${FORCE_BUILD:-false}"
+
+          while IFS= read -r ENTRY; do
+            BRANCH="$(jq -r '.branch' <<< "$ENTRY")"
+            COMMIT="$(jq -r '.commit' <<< "$ENTRY")"
+
+            LAST_COMMIT="$(
+              jq -r --arg branch "$BRANCH" \
+                '.[$branch] // ""' state.json
+            )"
+
+            echo ""
+            echo "Branch: $BRANCH"
+            echo "Current: $COMMIT"
+            echo "Last successful: ${LAST_COMMIT:-none}"
+
+            if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" \
+              && "$FORCE_BUILD" == "true" ]]; then
+
+              BUILD_REASON="manual force build"
+
+            elif [[ "$COMMIT" != "$LAST_COMMIT" ]]; then
+
+              BUILD_REASON="upstream commit changed"
+
+            else
+              echo "No update: $BRANCH"
+              continue
+            fi
+
+            echo "Selected: $BRANCH ($BUILD_REASON)"
+
+            BUILD_ENTRIES="$(
+              jq -c \
+                --arg branch "$BRANCH" \
+                --arg commit "$COMMIT" \
+                '. + [{branch: $branch, commit: $commit}]' \
+                <<< "$BUILD_ENTRIES"
+            )"
+
+          done < <(jq -c '.[]' branches.json)
+
+          echo "===== Build decision ====="
 
           if [[ "$ACTIVE_RUNS" -gt 0 ]]; then
             SHOULD_BUILD="false"
-            REASON="build already running or queued"
+            BUILD_ENTRIES='[]'
+            REASON="another build is already running or queued"
 
-          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+          elif [[ "$(jq 'length' <<< "$BUILD_ENTRIES")" -gt 0 ]]; then
             SHOULD_BUILD="true"
-            REASON="manual force build"
-
-          elif [[ "$UPSTREAM_COMMIT" != "$LAST_COMMIT" ]]; then
-            SHOULD_BUILD="true"
-            REASON="new upstream commit"
+            REASON="selected upstream branches need building"
 
           else
             SHOULD_BUILD="false"
-            REASON="no upstream update"
+            REASON="no upstream updates"
           fi
 
           {
-            echo "upstream_commit=$UPSTREAM_COMMIT"
-            echo "last_commit=$LAST_COMMIT"
             echo "should_build=$SHOULD_BUILD"
+            echo "branches_json=$(jq -c '.' <<< "$BUILD_ENTRIES")"
             echo "reason=$REASON"
           } >> "$GITHUB_OUTPUT"
 
           {
-            echo "### ZWRT Upstream Poll"
-            echo "- Trigger: $GITHUB_EVENT_NAME"
-            echo "- Upstream: \`$UPSTREAM_COMMIT\`"
-            echo "- Last successful: \`${LAST_COMMIT:-none}\`"
+            echo "### Branch comparison"
+            echo "- Discovered branches: $(jq 'length' branches.json)"
+            echo "- Selected branches: $(jq 'length' <<< "$BUILD_ENTRIES")"
             echo "- Active builds: $ACTIVE_RUNS"
-            echo "- Decision: **$SHOULD_BUILD** ($REASON)"
+            echo "- Decision: **$SHOULD_BUILD**"
+            echo "- Reason: $REASON"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Trigger firmware build
-        if: steps.check.outputs.should_build == 'true'
+        if: steps.compare.outputs.should_build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          UPSTREAM_COMMIT: ${{ steps.check.outputs.upstream_commit }}
+          BRANCHES_JSON: ${{ steps.compare.outputs.branches_json }}
         shell: bash
         run: |
           set -euo pipefail
 
-          if [[ ! "$UPSTREAM_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Invalid upstream commit SHA"
-            exit 1
-          fi
+          echo "===== Dispatch multi-branch build ====="
 
-          echo "New build requested."
-          echo "Pinned upstream commit: $UPSTREAM_COMMIT"
+          echo "$BRANCHES_JSON" | jq -e '
+            type == "array" and length > 0 and
+            all(.[];
+              (.branch | type == "string" and length > 0) and
+              (.commit | test("^[0-9a-f]{40}$|^[0-9a-f]{64}$"))
+            )
+          ' >/dev/null
 
           gh workflow run build-zwrt.yml \
             --repo "$GITHUB_REPOSITORY" \
             --ref main \
             -f force_build=true \
-            -f zwrt_ref="$UPSTREAM_COMMIT"
+            -f branches_json="$BRANCHES_JSON"
 
-          echo "Build workflow dispatched successfully."
-          echo "Pinned upstream commit: $UPSTREAM_COMMIT"
+          echo "Build workflow dispatched."
+          echo "$BRANCHES_JSON" | jq .
