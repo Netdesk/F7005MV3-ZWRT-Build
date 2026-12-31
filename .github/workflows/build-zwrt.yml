@@ -75,7 +75,7 @@ jobs:
 
             for attempt in 1 2 3; do
               UPSTREAM_COMMIT="$(git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=15 \
-                ls-remote https://github.com/fxfall/ZWRT.git refs/heads/next \
+                ls-remote https://github.com/fxfall/ZWRT.git refs/heads/master \
                 | awk 'NR==1 {print $1}' || true)"
 
               if [[ "$UPSTREAM_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
@@ -218,15 +218,15 @@ jobs:
 
           cd zwrt
 
-          # 获取 next 分支完整历史及远程跟踪分支
+          # 获取 master 分支完整历史及远程跟踪分支
           git fetch --no-tags origin \
-            +refs/heads/next:refs/remotes/origin/next
+            +refs/heads/master:refs/remotes/origin/master
 
           # 创建本地 next 分支，指向本次指定的上游提交
-          git checkout -B next "$ZWRT_COMMIT"
+          git checkout -B master "$ZWRT_COMMIT"
 
           # 设置 origin/next 为上游跟踪分支
-          git branch --set-upstream-to=origin/next next
+          git branch --set-upstream-to=origin/master master
 
           # 验证提交一致性
           ACTUAL_COMMIT="$(git rev-parse HEAD)"
