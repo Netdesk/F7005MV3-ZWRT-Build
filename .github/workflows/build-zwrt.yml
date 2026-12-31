@@ -1046,8 +1046,8 @@ jobs:
           set -euo pipefail
 
           DIR="firmware"
-          SHORT_COMMIT="${UPSTREAM_COMMIT:0:8}"
           UPSTREAM_COMMIT="$(tr -d '[:space:]' < zwrt-commit.txt)"
+          SHORT_COMMIT="${UPSTREAM_COMMIT:0:8}"
           TAG="zwrt-${ZWRT_BRANCH_SLUG}-$(date -u +%Y%m%d-%H%M)-run${GITHUB_RUN_NUMBER}"
 
           echo "===== Verify upstream commit ====="
