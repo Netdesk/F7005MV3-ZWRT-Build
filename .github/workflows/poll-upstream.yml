@@ -44,21 +44,35 @@ jobs:
           UPSTREAM_COMMIT=""
 
           for attempt in 1 2 3; do
-            UPSTREAM_COMMIT="$(
-              git ls-remote https://github.com/fxfall/ZWRT.git refs/heads/next \
-              | awk 'NR==1 {print $1}'
-            )"
+            echo "Checking upstream attempt $attempt..."
 
-            if [[ "$UPSTREAM_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-              break
+            API_RESULT=""
+
+            if API_RESULT="$(
+              gh api \
+                repos/fxfall/ZWRT/branches/next \
+                --jq '.commit.sha' 2>&1
+            )"; then
+              if [[ "$API_RESULT" =~ ^[0-9a-f]{40}$ ]]; then
+                UPSTREAM_COMMIT="$API_RESULT"
+                echo "Upstream check successful."
+                break
+              else
+                echo "Invalid upstream response: $API_RESULT"
+              fi
+            else
+              echo "GitHub API request failed:"
+              echo "$API_RESULT"
             fi
 
-            echo "Upstream check attempt $attempt failed."
-            sleep 5
+            if [[ "$attempt" -lt 3 ]]; then
+              echo "Retrying in 5 seconds..."
+              sleep 5
+            fi
           done
 
           if [[ ! "$UPSTREAM_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "ERROR: Cannot obtain valid upstream commit."
+            echo "::error::Cannot obtain valid upstream commit after 3 attempts."
             exit 1
           fi
 
@@ -139,7 +153,7 @@ jobs:
           set -euo pipefail
 
           if [[ ! "$UPSTREAM_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "ERROR: Invalid upstream commit SHA"
+            echo "::error::Invalid upstream commit SHA"
             exit 1
           fi
 
