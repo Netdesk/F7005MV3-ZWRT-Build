@@ -50,7 +50,7 @@ jobs:
 
             if API_RESULT="$(
               gh api \
-                repos/fxfall/ZWRT/branches/next \
+                repos/fxfall/ZWRT/branches/master \
                 --jq '.commit.sha' 2>&1
             )"; then
               if [[ "$API_RESULT" =~ ^[0-9a-f]{40}$ ]]; then
