@@ -370,6 +370,59 @@ jobs:
           rm -f "$KEY_TMP"
 
           echo "Vantage signing key installed successfully."
+
+      # 11B. 导入上游/feed 里没有的第三方包（iStore / MaoFan / 旁路由网关）
+      #     必须排在 11（feeds install）之后：这些 Makefile 都 include $(TOPDIR)/feeds/luci/luci.mk，
+      #     导入到 package/extra/ 由主树扫描，不改 feeds.conf，不动上游 pin。
+      - name: 11B - Import third-party packages
+        working-directory: zwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ISTORE_REPO="https://github.com/linkease/istore.git"
+          MAOFAN_REPO="https://github.com/huladabang/luci-theme-maofan.git"
+          GATEWAY_REPO="https://github.com/kenzok8/openwrt-packages.git"
+
+          echo "===== Clone third-party package sources ====="
+          rm -rf /tmp/src-istore /tmp/src-maofan /tmp/src-gateway
+          git clone -q --depth 1 "$ISTORE_REPO" /tmp/src-istore
+          git clone -q --depth 1 "$MAOFAN_REPO" /tmp/src-maofan
+          # kenzok8 的仓库很大，只取 luci-app-device-gateway 一个目录
+          git clone -q --depth 1 --filter=blob:none --sparse "$GATEWAY_REPO" /tmp/src-gateway
+          git -C /tmp/src-gateway sparse-checkout set luci-app-device-gateway
+
+          echo "===== Import into package/extra ====="
+          rm -rf package/extra
+          mkdir -p package/extra
+          # iStore：luci/ 下的 4 个包（luci-app-store / luci-lib-taskd / luci-lib-xterm / taskd）
+          cp -a /tmp/src-istore/luci/. package/extra/
+          # MaoFan：packages/ 下取 4 个包（maofan-screen 不装）
+          for pkg in luci-app-maofan luci-theme-maofan maofan-data maofan-stun; do
+            cp -a "/tmp/src-maofan/packages/$pkg" package/extra/
+          done
+          # 旁路由网关联动
+          cp -a /tmp/src-gateway/luci-app-device-gateway package/extra/
+
+          echo "===== Verify imported package recipes ====="
+          for pkg in \
+            luci-app-store luci-lib-taskd luci-lib-xterm taskd \
+            luci-app-maofan luci-theme-maofan maofan-data maofan-stun \
+            luci-app-device-gateway
+          do
+            test -s "package/extra/$pkg/Makefile" || {
+              echo "ERROR: 第三方包未导入: $pkg"
+              exit 1
+            }
+            echo "OK: package/extra/$pkg"
+          done
+
+          # 这些包靠 luci.mk 生成 LuCI 依赖，缺了会在 configure 阶段静默丢包
+          grep -rl 'feeds/luci/luci.mk' package/extra | wc -l
+
+          find package/extra -maxdepth 2 -name Makefile | sort
+          echo "Third-party packages imported successfully."
+
       # 12. 替换默认 LuCI 主题依赖为 Vantage
       - name: 12 - Replace default LuCI theme dependency
         working-directory: zwrt
@@ -499,9 +552,48 @@ jobs:
             htop \
             curl \
             nano \
-            luci-app-fwupdate
+            luci-app-fwupdate \
+            luci \
+            luci-compat \
+            luci-lua-runtime \
+            luci-theme-argon \
+            luci-theme-bootstrap \
+            luci-theme-maofan \
+            luci-app-package-manager \
+            luci-app-filemanager \
+            luci-app-nlbwmon \
+            nlbwmon \
+            luci-app-store \
+            luci-lib-taskd \
+            luci-lib-xterm \
+            taskd \
+            luci-app-maofan \
+            maofan-data \
+            maofan-stun \
+            luci-app-device-gateway \
+            ethtool \
+            ca-bundle \
+            xz-utils \
+            tar \
+            mount-utils \
+            script-utils \
+            kmod-tun \
+            kmod-nft-tproxy \
+            mtr-nojson \
+            kmod-nnp \
+            zte-pon-tools \
+            luci-app-zte-pon \
+            luci-app-zte-sqm \
+            luci-app-zte-audit \
+            zte-iptv-omcproxy \
+            zte-iptv-msd \
+            zte-iptv-epg-shanghai \
+            dnsmasq-full \
+            ip-full
           do
-            if ! grep -Eq "^[[:space:]]*config PACKAGE_${pkg}[[:space:]]*\$" tmp/.config-package.in; then
+            # tmp/.config-package.in 有两种行形态：\tconfig PACKAGE_x 与 \tmenuconfig PACKAGE_x
+            # （tar / xz-utils 这类带构建变体的包是 menuconfig），两种都要认。
+            if ! grep -Eq "^[[:space:]]*(menu)?config PACKAGE_${pkg}[[:space:]]*\$" tmp/.config-package.in; then
               echo "ERROR: Package is not registered: $pkg"
               exit 1
             fi
@@ -529,9 +621,14 @@ jobs:
               )
           )
           themes = {pkg for pkg in packages if pkg.startswith("luci-theme-")}
+          # keep 里的主题不会被下面生成的「is not set」清理掉：
+          # vantage 是默认主题；argon / maofan 是额外装进固件、可在 LuCI 里切换的主题。
           keep = {
               "luci-theme-vantage",
               "luci-i18n-vantage-theme-zh-cn",
+              "luci-theme-argon",
+              "luci-theme-bootstrap",
+              "luci-theme-maofan",
           }
 
           missing = keep - packages
@@ -747,6 +844,9 @@ jobs:
           keep = {
               "luci-theme-vantage",
               "luci-i18n-vantage-theme-zh-cn",
+              "luci-theme-argon",
+              "luci-theme-bootstrap",
+              "luci-theme-maofan",
           }
 
           missing = keep - enabled
@@ -792,7 +892,44 @@ jobs:
             curl \
             nano \
             fwupdate \
-            luci-app-fwupdate
+            luci-app-fwupdate \
+            luci \
+            luci-compat \
+            luci-lua-runtime \
+            luci-theme-argon \
+            luci-theme-bootstrap \
+            luci-theme-maofan \
+            luci-app-package-manager \
+            luci-app-filemanager \
+            luci-app-nlbwmon \
+            nlbwmon \
+            luci-app-store \
+            luci-lib-taskd \
+            luci-lib-xterm \
+            taskd \
+            luci-app-maofan \
+            maofan-data \
+            maofan-stun \
+            luci-app-device-gateway \
+            ethtool \
+            ca-bundle \
+            xz-utils \
+            tar \
+            mount-utils \
+            script-utils \
+            kmod-tun \
+            kmod-nft-tproxy \
+            mtr-nojson \
+            kmod-nnp \
+            zte-pon-tools \
+            luci-app-zte-pon \
+            luci-app-zte-sqm \
+            luci-app-zte-audit \
+            zte-iptv-omcproxy \
+            zte-iptv-msd \
+            zte-iptv-epg-shanghai \
+            dnsmasq-full \
+            ip-full
           do
             if grep -Fqx "CONFIG_PACKAGE_${pkg}=y" .config; then
               echo "OK: $pkg"
