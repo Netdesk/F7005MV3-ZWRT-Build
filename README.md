@@ -56,24 +56,51 @@
 
 ## 集成软件
 
+编译进固件的软件清单统一维护在 [`configs/f7005mv3.config`](configs/f7005mv3.config)，
+构建时由工作流「14 - Configure F7005MV3」合并进 `.config` 并逐条校验（缺一条即失败），
+所以下表与配置文件的对应关系是可验证的。
+
 ### LuCI 组件
 
-- Vantage LuCI 主题
-- 固件更新组件
-- ttyd
+- Vantage LuCI 主题（默认）、Bootstrap / Argon / MaoFan 主题（可在 LuCI 内切换）
+- `luci` 标准套件 + `luci-compat` / `luci-lua-runtime` 兼容层
+- 软件包管理：`luci-app-package-manager`
+- 文件管理：`luci-app-filemanager`
+- 固件更新组件（fwupdate）
+- ttyd（网页终端）
 - UPnP
 - WOL
-- ZTE IPTV
-- Flowproxy
+- ZTE IPTV + Flowproxy
+- 带宽监控：`luci-app-nlbwmon` + `nlbwmon`
+
+### iStore 与任务运行时（第三方源码，运行时导入）
+
+- `luci-app-store` / `luci-lib-taskd` / `luci-lib-xterm` / `taskd`
+
+### MaoFan 主题套装（第三方源码，运行时导入）
+
+- `luci-theme-maofan` / `luci-app-maofan` / `maofan-data` / `maofan-stun`
+- 旁路由网关联动：`luci-app-device-gateway`
+
+### ZTE / PON / NPU
+
+- `kmod-nnp`（上游已把 `kmod-zte-direct-ge` 与 `kmod-zte-npu-pon` 合并为这一个统一 NNP 驱动）
+- `zte-pon-tools` / `luci-app-zte-pon` / `luci-app-zte-sqm` / `luci-app-zte-audit`
+- `zte-iptv-omcproxy` / `zte-iptv-msd` / `zte-iptv-epg-shanghai`
+- 与设备 profile 默认保持一致的 `dnsmasq-full` / `ip-full`
 
 ### 常用工具
 
-- iperf3
-- tcpdump
-- htop
-- curl
-- nano
-- rsync
+- 网络诊断：iperf3、tcpdump、`mtr-nojson`、ethtool
+- 系统与压缩：htop、nano、rsync、curl、ca-bundle、xz-utils、tar、mount-utils、script-utils
+- 内核特性：kmod-tun、kmod-nft-tproxy
+
+### 第三方包的引入方式
+
+iStore、MaoFan、`luci-app-device-gateway` 不在上游 ZWRT 主树与官方 feed 里，
+由工作流「11B - Import third-party packages」在 `feeds install` 之后克隆源码，
+只把包目录拷进 `package/extra/`，**不追加 feed、不改 `feeds.conf.default` 的上游 pin**。
+源码仓库：`linkease/istore`、`huladabang/luci-theme-maofan`、`kenzok8/openwrt-packages`（仅 sparse 取 `luci-app-device-gateway`）。
 
 具体软件包以对应版本的固件编译配置为准。
 
@@ -212,3 +239,5 @@
   <br>
   <sub>Custom Firmware · Automated Build · PON / NPU · NPU-SQM · OAF Rules</sub>
 </p>
+
+> （注：部分内容由豆包 AI 生成）
