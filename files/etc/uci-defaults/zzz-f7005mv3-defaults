@@ -10,7 +10,7 @@ uci set luci.main.mediaurlbase='/luci-static/vantage'
 uci commit luci
 
 # Set LAN management address
-uci set network.lan.ipaddr='192.168.0.1'
+uci set network.lan.ipaddr='192.168.1.1'
 uci commit network
 
 # Enable cron for twice-monthly scheduled reboot
